@@ -49,3 +49,71 @@ test("notification is completed only after the moderation email is sent", async 
   assert.equal(sends, 1);
   assert.deepEqual(operations, ["claim", "email", "complete"]);
 });
+
+test("a temporary GitHub-to-gateway connection timeout is retried before SMTP", async () => {
+  let calls = 0, sends = 0, sleeps = 0;
+  const result = await sendBoardModerationNotifications({
+    environment: { HRM_APPROVAL_GATEWAY_URL: "https://approve.hrm.se/board.php", BOARD_NOTIFICATION_API_SECRET: "n".repeat(32) },
+    fetchImpl: async () => {
+      calls++;
+      if (calls === 1) throw new TypeError("fetch failed", { cause: new AggregateError([
+        Object.assign(new Error("connect timeout"), { code: "ETIMEDOUT" }),
+        Object.assign(new Error("IPv6 unreachable"), { code: "ENETUNREACH" }),
+      ]) });
+      return { ok: true, json: async () => ({ items: [] }) };
+    },
+    transportFactory: () => ({ sendMail: async () => { sends++; } }),
+    retrySleep: async () => { sleeps++; },
+  });
+  assert.deepEqual(result, { sent: false, count: 0 });
+  assert.equal(calls, 2);
+  assert.equal(sleeps, 1);
+  assert.equal(sends, 0);
+});
+
+test("persistent connection failure is bounded to three read-only claims and never sends mail", async () => {
+  let calls = 0, sends = 0;
+  await assert.rejects(sendBoardModerationNotifications({
+    environment: { HRM_APPROVAL_GATEWAY_URL: "https://approve.hrm.se", BOARD_NOTIFICATION_API_SECRET: "n".repeat(32) },
+    fetchImpl: async () => { calls++; throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" }); },
+    transportFactory: () => ({ sendMail: async () => { sends++; } }),
+    retrySleep: async () => {},
+  }), /connection reset/);
+  assert.equal(calls, 3);
+  assert.equal(sends, 0);
+});
+
+test("authentication errors are not retried and cause no email", async () => {
+  let calls = 0, sends = 0;
+  await assert.rejects(sendBoardModerationNotifications({
+    environment: { HRM_APPROVAL_GATEWAY_URL: "https://approve.hrm.se", BOARD_NOTIFICATION_API_SECRET: "n".repeat(32) },
+    fetchImpl: async () => { calls++; return { ok: false, status: 401 }; },
+    transportFactory: () => ({ sendMail: async () => { sends++; } }),
+    retrySleep: async () => { throw new Error("unexpected retry"); },
+  }), /status 401/);
+  assert.equal(calls, 1);
+  assert.equal(sends, 0);
+});
+
+test("after a sent email a completion failure never retries SMTP", async () => {
+  let mails = 0, claims = 0, completions = 0;
+  await assert.rejects(sendBoardModerationNotifications({
+    environment: {
+      HRM_APPROVAL_GATEWAY_URL: "https://approve.hrm.se",
+      BOARD_NOTIFICATION_API_SECRET: "n".repeat(32),
+      HRM_NOTIFY_EMAIL: "manifest@hrm.se",
+      SMTP_HOST: "smtp.example", SMTP_PORT: "465", SMTP_USERNAME: "user",
+      SMTP_PASSWORD: "password", SMTP_FROM: "manifest@hrm.se",
+    },
+    fetchImpl: async (_url, req) => {
+      if (JSON.parse(req.body).operation === "claim") { claims++; return { ok: true, json: async () => ({ items: [item] }) }; }
+      completions++;
+      throw Object.assign(new Error("completion connection lost"), { code: "ETIMEDOUT" });
+    },
+    transportFactory: () => ({ sendMail: async () => { mails++; } }),
+    retrySleep: async () => { throw new Error("unexpected retry after mail"); },
+  }), /completion connection lost/);
+  assert.equal(claims, 1);
+  assert.equal(mails, 1);
+  assert.equal(completions, 1);
+});

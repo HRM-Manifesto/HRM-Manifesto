@@ -24,12 +24,48 @@ export function buildBoardModerationEmail(items, recipient) {
   };
 }
 
-export async function sendBoardModerationNotifications({ environment = process.env, fetchImpl = fetch, transportFactory = nodemailer.createTransport } = {}) {
+// Retrying this read-only claim is safe: the gateway only SELECTs pending
+// cases. The SMTP send and the post-send completion are never retried here.
+const RETRYABLE_NETWORK_CODES = new Set(["ETIMEDOUT", "ENETUNREACH", "ECONNRESET", "ECONNREFUSED", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"]);
+function isTemporaryNetworkFailure(error) {
+  const seen = new Set();
+  const pending = [error];
+  while (pending.length && seen.size < 12) {
+    const current = pending.pop();
+    if (!current || typeof current !== "object" || seen.has(current)) continue;
+    seen.add(current);
+    if (current.name === "TimeoutError" || RETRYABLE_NETWORK_CODES.has(current.code)) return true;
+    if (current.cause) pending.push(current.cause);
+    if (Array.isArray(current.errors)) pending.push(...current.errors);
+  }
+  return false;
+}
+
+async function claimPendingNotifications(fetchImpl, url, headers, retrySleep) {
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetchImpl(url, {
+        method: "POST", headers, body: JSON.stringify({ operation: "claim" }),
+        redirect: "error", signal: AbortSignal.timeout(15_000),
+      });
+      if (response.ok) return response;
+      if (![502, 503, 504].includes(response.status) || attempt === 3) {
+        throw new Error(`Board notification API failed with status ${response.status}`);
+      }
+    } catch (error) {
+      if (!isTemporaryNetworkFailure(error) || attempt === 3) throw error;
+    }
+    await retrySleep(attempt * 1_000);
+  }
+  throw new Error("Board notification claim attempts exhausted");
+}
+
+export async function sendBoardModerationNotifications({ environment = process.env, fetchImpl = fetch, transportFactory = nodemailer.createTransport, retrySleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   const origin = safeLine(environment.HRM_APPROVAL_GATEWAY_URL, "HRM_APPROVAL_GATEWAY_URL");
   if (!["https://approve.hrm.se", "https://approve.hrm.se/board.php"].includes(origin)) throw new Error("Unexpected Approval Gateway origin");
   const secret = safeLine(environment.BOARD_NOTIFICATION_API_SECRET, "BOARD_NOTIFICATION_API_SECRET", 10_000);
   const headers = { Authorization: `Bearer ${secret}`, "X-HRM-Board-Authorization": `Bearer ${secret}`, Accept: "application/json", "Content-Type": "application/json" };
-  const response = await fetchImpl(`${origin}/api/board-notifications`, { method: "POST", headers, body: JSON.stringify({ operation: "claim" }), redirect: "error", signal: AbortSignal.timeout(15_000) });
+  const response = await claimPendingNotifications(fetchImpl, `${origin}/api/board-notifications`, headers, retrySleep);
   if (!response.ok) throw new Error(`Board notification API failed with status ${response.status}`);
   const payload = await response.json();
   if (!Array.isArray(payload.items)) throw new Error("Invalid Board notification API response");
