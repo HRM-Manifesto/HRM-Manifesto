@@ -109,3 +109,5 @@ pl/journal/metoda-redakcyjna.html
 sv/journal/redaktionell-metod.html
 journal/signatures/creation-to-emancipation/CURRENT_HTML_SHA256SUMS.txt
 journal/signatures/creation-to-emancipation/CURRENT_INTEGRITY.json
+journal/beyond-ai-welfare.html
+pl/journal/poza-dobrostanem-ai.html
